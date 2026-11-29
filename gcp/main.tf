@@ -1,7 +1,7 @@
 locals {
   app_name = "chiefvoice"
   enabled_apis = toset([
-    "aiplatform.googleapis.com", "artifactregistry.googleapis.com", "cloudbuild.googleapis.com",
+    "aiplatform.googleapis.com", "artifactregistry.googleapis.com", "cloudbuild.googleapis.com", "sqladmin.googleapis.com",
     "cloudresourcemanager.googleapis.com", "cloudtasks.googleapis.com", "compute.googleapis.com",
     "cloudfunctions.googleapis.com", "iam.googleapis.com", "iamcredentials.googleapis.com",
     "run.googleapis.com", "secretmanager.googleapis.com", "serviceusage.googleapis.com", "speech.googleapis.com", "sts.googleapis.com",
@@ -216,11 +216,13 @@ resource "google_project_iam_member" "github_deploy_service_usage" {
 resource "google_project_iam_member" "github_infra_terraform_roles" {
   for_each = toset([
     "roles/artifactregistry.admin",
+    "roles/cloudsql.admin",
     "roles/cloudtasks.admin",
     "roles/compute.admin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.workloadIdentityPoolAdmin",
     "roles/resourcemanager.projectIamAdmin",
+    "roles/run.admin",
     "roles/secretmanager.admin",
     "roles/serviceusage.serviceUsageAdmin",
     "roles/storage.admin",

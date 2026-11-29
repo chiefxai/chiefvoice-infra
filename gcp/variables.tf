@@ -25,6 +25,51 @@ variable "vm_disk_gb" {
   type    = number
   default = 50
 }
+variable "cloud_sql_tier" {
+  type        = string
+  default     = "db-custom-2-4096"
+  description = "Cloud SQL machine tier for the Cloud Run deployment database."
+}
+variable "cloud_sql_disk_gb" {
+  type        = number
+  default     = 50
+  description = "Initial Cloud SQL SSD size. Disk auto-resizing and PITR are enabled."
+}
+variable "cloud_sql_availability_type" {
+  type        = string
+  default     = "REGIONAL"
+  description = "Use REGIONAL for production HA; set ZONAL only for a reviewed cost tradeoff."
+  validation {
+    condition     = contains(["REGIONAL", "ZONAL"], var.cloud_sql_availability_type)
+    error_message = "cloud_sql_availability_type must be REGIONAL or ZONAL."
+  }
+}
+variable "cloud_run_api_min_instances" {
+  type        = number
+  default     = 1
+  description = "Warm backend instances help reduce telephony WebSocket cold starts."
+}
+variable "cloud_run_api_max_instances" {
+  type    = number
+  default = 20
+}
+variable "cloud_run_api_concurrency" {
+  type        = number
+  default     = 20
+  description = "Per-instance request concurrency; active WebSocket calls are long-running requests."
+}
+variable "cloud_run_api_cpu" {
+  type    = string
+  default = "2"
+}
+variable "cloud_run_api_memory" {
+  type    = string
+  default = "2Gi"
+}
+variable "cloud_run_frontend_max_instances" {
+  type    = number
+  default = 10
+}
 variable "terraform_state_bucket_name" {
   type        = string
   default     = "chiefvoice-tfstate-577933119654-8db79b617764"

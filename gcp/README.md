@@ -2,9 +2,9 @@
 
 This repository owns the active GCP Terraform root at `gcp/`. The target environment is project `chiefvoice-service` (project number `577933119654`), region `asia-south1`, zone `asia-south1-a`. The application and Cloud Build deploy workflow remain in [`chiefxai/chiefvoice`](https://github.com/chiefxai/chiefvoice).
 
-The deployment runs the API and PostgreSQL on a Compute Engine VM in the custom-mode `chiefvoice-vpc`. The VM uses the dedicated `chiefvoice-backend` subnet (`10.8.0.0/24`) in `asia-south1`. Cloud Tasks queues post-call work for a second-generation Cloud Function. The function reaches PostgreSQL through Direct VPC egress on the separate `chiefvoice-function-egress` subnet (`10.8.1.0/26`) in `asia-south1`; the VM firewall allows TCP 5432 only from that Function subnet. Cloud Storage holds recordings and encrypted backups. Terraform output values are the source of truth for the project, region, deployment service accounts, WIF provider resource name, and Cloud Build substitutions.
+The existing deployment runs the API and PostgreSQL on a Compute Engine VM in the custom-mode `chiefvoice-vpc`. This Terraform root now also provisions a parallel Cloud Run + Cloud SQL target for the separated API and frontend. Cloud Run services use a dedicated backend identity and Cloud SQL connector; Cloud Tasks queues post-call work for a separate authenticated second-generation Cloud Function. Cloud SQL enables automated backups and point-in-time recovery. Cloud Storage holds recordings and encrypted backups. Terraform outputs are the source of truth for project, region, deployment service accounts, WIF provider, service URLs, database connection name, and Cloud Build substitutions.
 
-The Cloud Run service agent's default `roles/run.serviceAgent` role supplies the Direct VPC network permissions. Keep that Google-managed role intact; this configuration adds no broader network IAM grant. The function uses `private-ranges-only`, so only private destinations such as the VM database use the VPC path.
+The retained VM and its original post-call function use the custom VPC and Direct VPC egress. The new Cloud Run API and post-call function connect to Cloud SQL through the Cloud SQL connector and do not depend on the legacy VM subnet. Keep the Cloud Run service agent's default `roles/run.serviceAgent` role intact; this configuration adds no broader network IAM grant.
 
 The administrator reported that `chiefvoice-vpc` did not exist and the listed project subnet was `10.160.0.0/20`. The proposed `10.8.0.0/24` backend range and `10.8.1.0/26` Function range are disjoint from that reported subnet, each other, and the auto-mode subnet block. Because the target VPC was absent, it had no attached routes or peerings to inspect; the main root also declares no custom routes or peerings. Refresh live range checks before applying if the VPC has since been created, and check again before adding any future peering or route. Both subnets leave Private Google Access disabled because the Function does not require Google APIs through internal IP addresses.
 
@@ -76,7 +76,7 @@ cp gcp/backend.hcl.example gcp/backend.hcl
 cp gcp/terraform.tfvars.example gcp/terraform.tfvars
 ```
 
-The example targets `chiefvoice-service`, `asia-south1`, and the existing bucket `chiefvoice-service` for application objects. Verify that bucket’s purpose and import it if it is the bucket to retain. The example state bucket name is the verified replacement above. Configure `public_domain`, OIDC settings, trusted platform-admin subjects, VM size, and other required values before planning. The output sync rejects empty or malformed Cloud Build substitutions, so configure the OIDC substitution values before syncing deployment configuration.
+The example targets `chiefvoice-service`, `asia-south1`, and the existing bucket `chiefvoice-service` for application objects. Verify that bucket’s purpose and import it if it is the bucket to retain. The example state bucket name is the verified replacement above. Configure `public_domain`, OIDC settings, trusted platform-admin subjects, Cloud Run/Cloud SQL sizing, and other required values before planning. The output sync rejects empty or malformed Cloud Build substitutions, so configure the OIDC substitution values before syncing deployment configuration.
 
 Initialize the main backend using the created bucket and prefix `chiefvoice/prod`:
 
@@ -169,11 +169,11 @@ The sync workflow authenticates to GCP using `GCP_INFRA_TERRAFORM_SERVICE_ACCOUN
 
 After the ADC bootstrap and GitHub variable setup, use `.github/workflows/terraform-apply-gcp.yml` from `main` for routine changes. Inspect the generated plan and approve only after reviewing all resource actions. The `terraform-gcp-region.yml` workflow is a separate data-discard migration workflow; it must not be used as a shortcut for project correction. The CI workflows never replace the need to inspect the plan.
 
-Once infrastructure applies and output sync succeeds, verify that all six app repository variables are present without printing their values. Confirm DNS for the configured public domain points to the `backend_external_ip` output. Then run the `Deploy to GCP` workflow in `chiefxai/chiefvoice` on `main`. It authenticates through the synced WIF provider and Terraform-generated deployment service account, then submits the Cloud Build deployment.
+Once infrastructure applies and output sync succeeds, verify that all six app repository variables are present without printing their values. Configure the Auth0 SPA's allowed callback and web origins to include `cloud_run_console_url`; calls use the same-origin console proxy and Vobiz callbacks use `cloud_run_api_url`. Run the `Deploy to GCP` workflow in `chiefxai/chiefvoice` on `main`. It authenticates through the synced WIF provider and Terraform-generated deployment service account, then submits Cloud Build to deploy the isolated post-call function, run the Cloud SQL migration job, and update the Cloud Run API and console services. The Cloud Run database is empty until a separate data migration is performed; do not move customer traffic before that migration is planned and completed.
 
-The Cloud Build pipeline builds the API and React console images, deploys the post-call function, runs migrations, and exposes API/console on the configured HTTPS domain. Post-call transcript review uses Cloud Speech-to-Text Chirp 2 in `asia-southeast1`. The VM-only `deploy.sh` path does not deploy changes under `deploy/gcp/post-call-function/`; use Cloud Build for those changes.
+The Cloud Build pipeline builds API and React console images, deploys the Cloud Run-specific post-call function, runs migrations through a Cloud Run Job, and updates the API and console services. It smoke-checks health and API routes through the console proxy. Post-call transcript review uses Cloud Speech-to-Text Chirp 2 in `asia-southeast1`. The Cloud Build pipeline is the deployment path for Cloud Run.
 
-For a manual VM connection after deployment:
+The existing VM remains in place as a rollback target during cutover. For a manual VM connection:
 
 ```sh
 gcloud compute ssh chiefvoice-backend \
@@ -182,10 +182,22 @@ gcloud compute ssh chiefvoice-backend \
 
 ## VM sizing
 
-The Terraform example uses an `e2-standard-2` VM (2 vCPUs, 8 GB RAM) and a 50 GB boot disk. Set `vm_machine_type` and `vm_disk_gb` in the reviewed variables file, then inspect the protected workflow plan before applying.
+Legacy VM sizing uses an `e2-standard-2` VM and a 50 GB boot disk. The Cloud Run target defaults to one warm API instance, 20 maximum instances, 20 requests per instance, and a regional `db-custom-2-4096` Cloud SQL instance. Set `cloud_run_*` inputs in the reviewed variables file after estimating concurrent call load and cost; inspect the protected workflow plan before applying.
 
 ## Backup and restore
 
-The API takes service-scoped PostgreSQL backups with `pg_dump`, encrypts each archive, and stores it in the private object bucket. The VM service account has object access. Check a restore only into a disposable database using `sudo chiefvoice-backup-restore-check`; never restore over production data.
+The VM API takes service-scoped PostgreSQL backups with `pg_dump`, encrypts each archive, and stores it in the private object bucket. The VM service account has object access. Check a restore only into a disposable database using `sudo chiefvoice-backup-restore-check`; never restore over production data. Cloud SQL uses automated backups and point-in-time recovery; verify its restore procedure before migrating production rows.
 
-The GCS Terraform state includes generated secrets and rendered startup configuration. Protect its access and version history. The older `../scalable-gcp` Cloud Run/Cloud SQL design is not active.
+The GCS Terraform state includes generated secrets and rendered startup configuration. Protect its access and version history. The older `../scalable-gcp` Cloud Run/Cloud SQL design is separate from this active root.
+
+## Cloud Run target and migration boundary
+
+Terraform adds `chiefvoice-api` and `chiefvoice-console` Cloud Run services, a Cloud SQL instance accessed through the Cloud SQL Auth Proxy connector (with no authorized network ranges), per-service runtime identities, API-specific Secret Manager access, and a dedicated post-call Cloud Tasks queue. The console container proxies `/v1`, health, metrics, and API documentation paths to the API service, keeping browser API requests same-origin. The API service accepts public Cloud Run ingress because the console proxy and phone provider callbacks need to reach it; application routes still enforce OIDC or API-key authentication.
+
+The backend timeout is 3600 seconds for phone media WebSockets. One warm API instance is configured by default to reduce call startup latency. Adjust `cloud_run_api_min_instances`, `cloud_run_api_max_instances`, `cloud_run_api_concurrency`, CPU, memory, and the Cloud SQL tier after reviewing expected concurrent calls and cost. The console runtime identity has no database, Secret Manager, or Vertex permissions.
+
+The Cloud Run database is a new database. Terraform does not copy production rows from the VM PostgreSQL instance. Keep the old VM and its original post-call function/queue during this rollout. Before directing customer traffic at the new services, plan and execute a reviewed PostgreSQL migration, verify recordings and call data, and decide how to drain outstanding tasks. The new function and task queue use `*-cloudrun` names so they do not take over the VM workload during staging. Do not remove VM resources until cutover and rollback windows have closed.
+
+Cloud Run URLs are exposed as the `cloud_run_api_url` and `cloud_run_console_url` outputs. Configure the Auth0 SPA callback and allowed web origins with the console URL, and use the API URL for Vobiz callbacks until a custom-domain load balancer/domain mapping is configured. The current Terraform does not move the existing DNS record or provision a custom-domain HTTPS load balancer. Cloud Build deploys the API and console images, deploys the isolated post-call function, runs an Alembic Cloud Run Job against Cloud SQL, then updates both services and smoke-checks the console proxy.
+
+The infra Actions workflow and Workload Identity condition intentionally permit stateful applies only from `main`; `feature/pipeline` can be reviewed and CI-validated but must be merged before using the protected Terraform apply workflow. No infrastructure plan or apply was run for this change.
